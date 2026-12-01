@@ -197,6 +197,11 @@ pub const Uniforms = extern struct {
     /// Various booleans, in a packed struct for space efficiency.
     bools: Bools align(4),
 
+    /// Smooth scrolling: how many pixels the cell grid is shifted up from
+    /// the row-aligned viewport. When non-zero the grid has one extra row
+    /// below the viewport and text is clipped to the grid area.
+    scroll_offset: f32 align(4) = 0,
+
     const Bools = packed struct(u32) {
         /// Whether the cursor is 2 cells wide.
         cursor_wide: bool,

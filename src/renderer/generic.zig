@@ -108,6 +108,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         const shaderpkg = GraphicsAPI.shaders;
         const Shaders = shaderpkg.Shaders;
 
+        /// True if this renderer can draw the cell grid at a sub-row pixel
+        /// offset (smooth scrolling). Only the OpenGL shaders support it.
+        pub const supports_pixel_scroll = @hasField(shaderpkg.Uniforms, "scroll_offset");
+
         /// Allocator that can be used
         alloc: std.mem.Allocator,
 
@@ -273,6 +277,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// The render state we update per loop.
         terminal_state: terminal.RenderState = .empty,
+
+        /// Extra rows (overscan below the viewport) currently held in
+        /// `cells` beyond the viewport rows, for smooth scrolling.
+        cells_overscan: terminal.size.CellCountInt = 0,
 
         /// The number of frames since the last terminal state reset.
         /// We reset the terminal state after ~100,000 frames (about 10 to
@@ -777,6 +785,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         // that in updateFrame.
                         @intFromFloat(@round(options.config.background_opacity * 255.0)),
                     },
+                    .scroll_offset = 0,
                     .bools = .{
                         .cursor_wide = false,
                         .use_display_p3 = options.config.colorspace == .@"display-p3",
@@ -1403,6 +1412,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 preedit: ?renderer.State.Preedit,
                 scrollbar: terminal.Scrollbar,
                 overlay_features: []const Overlay.Feature,
+                scroll_offset: f32,
             };
 
             // Update all our data as tightly as possible within the mutex.
@@ -1481,6 +1491,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // denormalization) is deferred to the endUpdate call
                 // outside of this critical section, keeping our lock
                 // hold time as short as possible.
+                //
+                // For smooth scrolling we also capture the row just below
+                // the viewport, which is revealed by the pixel offset.
+                if (comptime supports_pixel_scroll) {
+                    self.terminal_state.overscan_request = .{
+                        .below = if (state.scroll_offset > 0) 1 else 0,
+                    };
+                }
                 try self.terminal_state.beginUpdate(
                     self.alloc,
                     state.terminal,
@@ -1558,6 +1576,18 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .preedit = preedit,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
+
+                    // The pixel offset only applies while the viewport is
+                    // where it was computed for and a row exists below it
+                    // to reveal.
+                    .scroll_offset = if (comptime supports_pixel_scroll)
+                        (if (self.terminal_state.overscan.below > 0 and
+                            state.scroll_offset_row == scrollbar.offset)
+                            state.scroll_offset
+                        else
+                            0)
+                    else
+                        0,
                 };
             };
 
@@ -1663,6 +1693,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     comptime assert(@TypeOf(err) == error{OutOfMemory});
                     log.warn("error rebuilding GPU cells err={}", .{err});
                 };
+
+                if (comptime supports_pixel_scroll) {
+                    self.uniforms.scroll_offset = critical.scroll_offset;
+                }
 
                 // The scrollbar is only emitted during draws so we also
                 // check the scrollbar cache here and update if needed.
@@ -2276,7 +2310,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.size.padding,
                 .{
                     .columns = self.cells.size.columns,
-                    .rows = self.cells.size.rows,
+                    .rows = self.cells.size.rows - self.cells_overscan,
                 },
                 .{
                     .width = self.grid_metrics.cell_width,
@@ -2635,19 +2669,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         ) Allocator.Error!void {
             const state: *terminal.RenderState = &self.terminal_state;
 
+            // The cell buffer holds the viewport plus any overscan rows
+            // below it (smooth scrolling). The shaders only treat the
+            // viewport rows as the grid, see `uniforms.grid_size`.
+            const overscan: terminal.size.CellCountInt = @intCast(state.overscan.below);
+            const total_rows: terminal.size.CellCountInt = state.rows + overscan;
+
             const grid_size_diff =
-                self.cells.size.rows != state.rows or
+                self.cells.size.rows != total_rows or
                 self.cells.size.columns != state.cols;
 
             if (grid_size_diff) {
                 var new_size = self.cells.size;
-                new_size.rows = state.rows;
+                new_size.rows = total_rows;
                 new_size.columns = state.cols;
                 try self.cells.resize(self.alloc, new_size);
+                self.cells_overscan = overscan;
 
                 // Update our uniforms accordingly, otherwise
                 // our background cells will be out of place.
-                self.uniforms.grid_size = .{ new_size.columns, new_size.rows };
+                self.uniforms.grid_size = .{ new_size.columns, state.rows };
             }
 
             const rebuild = state.dirty == .full or grid_size_diff;
@@ -2689,7 +2730,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // the viewport is shorter than the cell contents buffer, we align
             // the top of the viewport with the top of the contents buffer.
             const row_len: usize = @min(
-                state.rows,
+                total_rows,
                 self.cells.size.rows,
             );
 
@@ -2959,7 +3000,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         &state.colors.palette,
                         state.colors.background,
                     );
-                } else if (y == self.cells.size.rows - 1) {
+                } else if (y == state.rows - 1) {
                     self.uniforms.padding_extend.down = !rowNeverExtendBg(
                         row,
                         cells_raw,

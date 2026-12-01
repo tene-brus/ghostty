@@ -14,10 +14,21 @@ in CellTextVertexOut {
 const uint ATLAS_GRAYSCALE = 0u;
 const uint ATLAS_COLOR = 1u;
 
+// Position the origin to the upper left
+layout(origin_upper_left) in vec4 gl_FragCoord;
+
 // Must declare this output for some versions of OpenGL.
 layout(location = 0) out vec4 out_FragColor;
 
 void main() {
+    // While smooth scrolling, the shifted grid pokes into the padding
+    // above and below the terminal area. Clip it there.
+    if (scroll_offset > 0.0 &&
+        (gl_FragCoord.y < grid_padding.x ||
+         gl_FragCoord.y >= screen_size.y - grid_padding.z)) {
+        discard;
+    }
+
     bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0;
     bool use_linear_correction = (bools & USE_LINEAR_CORRECTION) != 0;
 

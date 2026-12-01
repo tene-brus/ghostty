@@ -751,6 +751,14 @@ pub const Surface = extern struct {
         /// stops scrolling.
         pending_horizontal_scroll_reset: ?c_uint = null,
 
+        /// Frame clock tick callback id that drives scroll momentum, or
+        /// zero when momentum is not running.
+        momentum_tick_id: c_uint = 0,
+
+        /// Frame time (microseconds) of the previous momentum tick, zero
+        /// before the first tick.
+        momentum_last_frame_time: i64 = 0,
+
         overrides: struct {
             command: ?configpkg.Command = null,
             shell_integration: ?configpkg.Config.ShellIntegration = null,
@@ -1943,6 +1951,11 @@ pub const Surface = extern struct {
             priv.pending_horizontal_scroll_reset = null;
         }
 
+        if (priv.momentum_tick_id != 0) {
+            self.as(gtk.Widget).removeTickCallback(priv.momentum_tick_id);
+            priv.momentum_tick_id = 0;
+        }
+
         // This works around a GTK double-free bug where if you bind
         // to a top-level template child, it frees twice if the widget is
         // also the root child of the template. By unsetting the child here,
@@ -3123,7 +3136,11 @@ pub const Surface = extern struct {
         _: *gtk.EventControllerScroll,
         self: *Self,
     ) callconv(.c) void {
-        self.private().precision_scroll = true;
+        const priv = self.private();
+        priv.precision_scroll = true;
+
+        // A new touch stops any glide in progress.
+        if (priv.core_surface) |surface| surface.momentumCancel();
     }
 
     fn ecMouseScrollVerticalPrecisionEnd(
@@ -3131,6 +3148,70 @@ pub const Surface = extern struct {
         self: *Self,
     ) callconv(.c) void {
         self.private().precision_scroll = false;
+    }
+
+    /// Fingers left the touchpad while moving. GTK gives us the release
+    /// velocity (in the same units as the scroll deltas, per second) and
+    /// leaves any kinetic scrolling to us.
+    fn ecMouseScrollVerticalDecelerate(
+        _: *gtk.EventControllerScroll,
+        _: f64,
+        vel_y: f64,
+        self: *Self,
+    ) callconv(.c) void {
+        const priv: *Private = self.private();
+        const surface = priv.core_surface orelse return;
+
+        // Same scaling as ecMouseScrollVertical applies to precision deltas.
+        const scaled = self.scaledCoordinates(0, vel_y);
+        if (!surface.momentumStart(scaled.y * -1 * 10.0)) return;
+
+        // Restart timing for this glide. If a tick callback is already
+        // registered (momentum raced a previous glide) it is reused.
+        priv.momentum_last_frame_time = 0;
+        if (priv.momentum_tick_id == 0) {
+            priv.momentum_tick_id = self.as(gtk.Widget).addTickCallback(
+                momentumTick,
+                self,
+                null,
+            );
+        }
+    }
+
+    /// Frame clock callback that advances scroll momentum.
+    fn momentumTick(
+        _: *gtk.Widget,
+        frame_clock: *gdk.FrameClock,
+        ud: ?*anyopaque,
+    ) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
+        const priv: *Private = self.private();
+
+        const keep_going = keep: {
+            const surface = priv.core_surface orelse break :keep false;
+
+            const now = frame_clock.getFrameTime();
+            const last = priv.momentum_last_frame_time;
+            priv.momentum_last_frame_time = now;
+
+            // The first tick only establishes the time base. Cap the step
+            // so a stalled frame doesn't make the content jump.
+            const dt: f64 = if (last == 0)
+                0
+            else
+                @min(0.1, @as(f64, @floatFromInt(now - last)) / 1_000_000.0);
+
+            break :keep surface.momentumTick(dt) catch |err| {
+                log.warn("error in scroll momentum err={}", .{err});
+                break :keep false;
+            };
+        };
+
+        if (!keep_going) {
+            priv.momentum_tick_id = 0;
+            return 0; // G_SOURCE_REMOVE
+        }
+        return 1; // G_SOURCE_CONTINUE
     }
 
     fn ecMouseScrollVertical(
@@ -3966,6 +4047,7 @@ pub const Surface = extern struct {
             class.bindTemplateCallback("scroll_vertical", &ecMouseScrollVertical);
             class.bindTemplateCallback("scroll_vertical_begin", &ecMouseScrollVerticalPrecisionBegin);
             class.bindTemplateCallback("scroll_vertical_end", &ecMouseScrollVerticalPrecisionEnd);
+            class.bindTemplateCallback("scroll_vertical_decelerate", &ecMouseScrollVerticalDecelerate);
             class.bindTemplateCallback("scroll_horizontal", &ecMouseScrollHorizontal);
             class.bindTemplateCallback("drop", &dtDrop);
             class.bindTemplateCallback("render_surface_realize", &renderSurfaceRealize);

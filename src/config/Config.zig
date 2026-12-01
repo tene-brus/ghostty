@@ -999,6 +999,37 @@ palette: Palette = .{},
 /// The default value is "3" for discrete devices and "1" for precision devices.
 @"mouse-scroll-multiplier": MouseScrollMultiplier = .default,
 
+/// Scroll the viewport by pixels instead of whole rows when using a precision
+/// scrolling device such as a touchpad. The cell grid moves smoothly with
+/// your fingers and a partial row is shown at the bottom edge while you
+/// scroll through the scrollback.
+///
+/// This only affects the primary screen when the running application has not
+/// enabled mouse reporting. Scroll wheels (discrete scrolling), mouse
+/// reporting, and the alternate screen behave as if this were `false`.
+///
+/// This is currently only implemented by the OpenGL renderer (Linux/GTK).
+/// Kitty graphics images are not moved by the sub-row offset and snap to
+/// whole rows.
+///
+/// The default value is `true`.
+@"mouse-scroll-pixel": bool = true,
+
+/// Keep scrolling smoothly after your fingers leave a precision scrolling
+/// device such as a touchpad. The value is the friction applied to the
+/// scroll speed for every 1/60th of a second, from 0 to 1. Lower values stop
+/// sooner and higher values glide for longer. A value of `0` disables
+/// momentum.
+///
+/// Momentum requires `mouse-scroll-pixel` and is cancelled by any new touch,
+/// key press or wheel movement. It is currently only implemented by the GTK
+/// application runtime.
+///
+/// The value is clamped to [0, 0.999].
+///
+/// The default value is `0.96`.
+@"mouse-scroll-momentum": f64 = 0.96,
+
 /// The opacity level (opposite of transparency) of the background. A value of
 /// 1 is fully opaque and a value of 0 is fully transparent. A value less than 0
 /// or greater than 1 will be clamped to the nearest valid value.
@@ -4915,6 +4946,12 @@ pub fn finalize(self: *Config) !void {
     // Clamp our mouse scroll multiplier
     self.@"mouse-scroll-multiplier".precision = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".precision));
     self.@"mouse-scroll-multiplier".discrete = @min(10_000.0, @max(0.01, self.@"mouse-scroll-multiplier".discrete));
+
+    // Clamp our scroll momentum friction
+    if (!std.math.isFinite(self.@"mouse-scroll-momentum")) {
+        self.@"mouse-scroll-momentum" = 0;
+    }
+    self.@"mouse-scroll-momentum" = @min(0.999, @max(0.0, self.@"mouse-scroll-momentum"));
 
     // Clamp our split opacity
     self.@"unfocused-split-opacity" = @min(1.0, @max(0.15, self.@"unfocused-split-opacity"));

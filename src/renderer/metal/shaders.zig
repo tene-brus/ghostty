@@ -254,6 +254,10 @@ pub const Uniforms = extern struct {
         use_linear_correction: bool align(1) = false,
     },
 
+    /// Smooth scrolling offset in pixels. Unused by the Metal shaders
+    /// (not supported there), present so shared renderer code compiles.
+    scroll_offset: f32 align(4) = 0,
+
     const PaddingExtend = packed struct(u8) {
         left: bool = false,
         right: bool = false,

@@ -33,6 +33,15 @@ preedit: ?Preedit = null,
 /// need about the mouse.
 mouse: Mouse = .{},
 
+/// Sub-row scroll offset in pixels for smooth scrolling: how far the
+/// cell grid is shifted up from the row-aligned viewport. Zero when the
+/// viewport is aligned. The renderer only honors it while the viewport
+/// still sits at `scroll_offset_row` (the scrollbar offset it was
+/// computed for), so it is dropped automatically if the viewport moves
+/// by any other means.
+scroll_offset: f32 = 0,
+scroll_offset_row: usize = 0,
+
 /// The number of threads currently waiting to acquire `mutex` via
 /// `lockDemand`. This is not protected by the mutex; it is read by
 /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to

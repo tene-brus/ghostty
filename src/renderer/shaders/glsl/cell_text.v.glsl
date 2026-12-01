@@ -49,6 +49,9 @@ void main() {
     // Convert the grid x, y into world space x, y by accounting for cell size
     vec2 cell_pos = cell_size * vec2(grid_pos);
 
+    // Smooth scrolling shifts the whole grid up by a sub-row offset.
+    cell_pos.y -= scroll_offset;
+
     int vid = gl_VertexID;
 
     // We use a triangle strip with 4 vertices to render quads,

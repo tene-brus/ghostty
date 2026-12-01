@@ -12,7 +12,17 @@ layout(binding = 1, std430) readonly buffer bg_cells {
 
 vec4 cell_bg() {
     uvec2 grid_size = unpack2u16(grid_size_packed_2u16);
-    ivec2 grid_pos = ivec2(floor((gl_FragCoord.xy - grid_padding.wx) / cell_size));
+    vec2 frag = gl_FragCoord.xy;
+
+    // Smooth scrolling shifts the grid up by a sub-row offset, but only
+    // within the terminal area. The padding keeps its original lookup so
+    // that it extends (or not) from the first and last viewport row.
+    bool in_rows = scroll_offset > 0.0 &&
+        frag.y >= grid_padding.x &&
+        frag.y < screen_size.y - grid_padding.z;
+    if (in_rows) frag.y += scroll_offset;
+
+    ivec2 grid_pos = ivec2(floor((frag - grid_padding.wx) / cell_size));
     bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0;
 
     vec4 bg = vec4(0.0);
@@ -33,7 +43,11 @@ vec4 cell_bg() {
     }
 
     // Clamp y position if we should extend, otherwise discard if out of bounds.
-    if (grid_pos.y < 0) {
+    // Rows shifted by smooth scrolling are always in bounds (the buffer holds
+    // one extra row below the viewport).
+    if (in_rows) {
+        grid_pos.y = clamp(grid_pos.y, 0, int(grid_size.y));
+    } else if (grid_pos.y < 0) {
         if ((padding_extend & EXTEND_UP) != 0) {
             grid_pos.y = 0;
         } else {

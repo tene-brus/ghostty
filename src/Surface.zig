@@ -251,6 +251,13 @@ const Mouse = struct {
     pending_scroll_x: f64 = 0,
     pending_scroll_y: f64 = 0,
 
+    /// Sub-cell pixel scrolling and momentum state. See `scrollPixels`.
+    pixel_scroll: input.PixelScroll = .{},
+
+    /// The scrollbar offset (viewport row) that `pixel_scroll.frac` is
+    /// valid for. If the viewport moved by other means we drop the frac.
+    pixel_scroll_row: usize = 0,
+
     /// True if the mouse is hidden
     hidden: bool = false,
 
@@ -324,6 +331,8 @@ const DerivedConfig = struct {
     mouse_hide_while_typing: bool,
     mouse_reporting: bool,
     mouse_scroll_multiplier: configpkg.MouseScrollMultiplier,
+    mouse_scroll_pixel: bool,
+    mouse_scroll_momentum: f64,
     mouse_shift_capture: configpkg.MouseShiftCapture,
     fullscreen: configpkg.Fullscreen,
     macos_non_native_fullscreen: configpkg.NonNativeFullscreen,
@@ -405,6 +414,8 @@ const DerivedConfig = struct {
             .mouse_hide_while_typing = config.@"mouse-hide-while-typing",
             .mouse_reporting = config.@"mouse-reporting",
             .mouse_scroll_multiplier = config.@"mouse-scroll-multiplier",
+            .mouse_scroll_pixel = config.@"mouse-scroll-pixel",
+            .mouse_scroll_momentum = config.@"mouse-scroll-momentum",
             .mouse_shift_capture = config.@"mouse-shift-capture",
             .fullscreen = config.fullscreen,
             .macos_non_native_fullscreen = config.@"macos-non-native-fullscreen",
@@ -2795,6 +2806,9 @@ pub fn keyCallback(
 ) !InputEffect {
     // log.warn("text keyCallback event={}", .{event_orig});
 
+    // Any key press stops scroll momentum.
+    self.mouse.pixel_scroll.momentumCancel();
+
     // Apply key remappings to transform modifiers before any processing.
     // This allows users to remap modifier keys at the app level.
     var event = event_orig;
@@ -3596,6 +3610,17 @@ pub fn scrollCallback(
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
 
+    // Any scroll event (including the start of a new touch) stops momentum.
+    self.mouse.pixel_scroll.momentumCancel();
+
+    // Precision scrolling moves the viewport by pixels when we can.
+    if (scroll_mods.precision and yoff != 0) {
+        if (try self.scrollPixels(yoff)) {
+            try self.queueRender();
+            return;
+        }
+    }
+
     const y: ScrollAmount = if (yoff == 0) .{} else y: {
         // We use cell_size to determine if we have accumulated enough to trigger a scroll
         const cell_size: f64 = @floatFromInt(self.size.cell.height);
@@ -3681,6 +3706,9 @@ pub fn scrollCallback(
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
 
+        // Whatever follows is line-based, so drop any pixel offset.
+        self.clearPixelScroll();
+
         // If we have an active mouse reporting mode, clear the selection.
         // The selection can occur if the user uses the shift mod key to
         // override mouse grabbing from the window.
@@ -3758,6 +3786,91 @@ pub fn scrollCallback(
     }
 
     try self.queueRender();
+}
+
+/// True if pixel scrolling can apply right now: enabled, supported by the
+/// renderer, on the primary screen, and the app is not using the mouse.
+/// Caller must hold the renderer state mutex.
+fn pixelScrollEligible(self: *Surface) bool {
+    if (comptime !rendererpkg.Renderer.supports_pixel_scroll) return false;
+    return self.config.mouse_scroll_pixel and
+        self.io.terminal.screens.active_key == .primary and
+        !self.isMouseReporting();
+}
+
+/// Drop any sub-row offset so the renderer draws whole rows.
+/// Caller must hold the renderer state mutex.
+fn clearPixelScroll(self: *Surface) void {
+    self.mouse.pixel_scroll.frac = 0;
+    self.renderer_state.scroll_offset = 0;
+}
+
+/// Scroll the viewport by `yoff` precision units (positive is up) as a
+/// whole number of rows plus a pixel remainder that the renderer applies
+/// to the cell grid. Returns false (doing nothing) if pixel scrolling does
+/// not apply, in which case the caller scrolls by rows as usual.
+fn scrollPixels(self: *Surface, yoff: f64) !bool {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    if (!self.pixelScrollEligible()) return false;
+
+    const ps = &self.mouse.pixel_scroll;
+    const pages = &self.io.terminal.screens.active.pages;
+
+    // If the viewport moved without us (keybinds, output, resize) the
+    // old fractional offset no longer means anything.
+    const before = pages.scrollbar();
+    if (before.offset != self.mouse.pixel_scroll_row) ps.frac = 0;
+
+    const cell_h: f64 = @floatFromInt(self.size.cell.height);
+    const requested = ps.scroll(yoff * self.config.mouse_scroll_multiplier.precision, cell_h);
+    if (requested != 0) self.io.terminal.scrollViewport(.{ .delta = requested });
+
+    const after = pages.scrollbar();
+    const moved: isize = @as(isize, @intCast(after.offset)) - @as(isize, @intCast(before.offset));
+    const at_bottom = after.offset + after.len >= after.total;
+    if (ps.settle(requested, moved, at_bottom)) ps.momentumCancel();
+
+    self.mouse.pixel_scroll_row = after.offset;
+    self.renderer_state.scroll_offset = ps.offset();
+    self.renderer_state.scroll_offset_row = after.offset;
+    return true;
+}
+
+/// Begin scroll momentum after a precision scroll ended. `velocity` is in
+/// the same units as the `scrollCallback` y offset per second (positive is
+/// up). The apprt then calls `momentumTick` every frame.
+pub fn momentumStart(self: *Surface, velocity: f64) bool {
+    const friction = self.config.mouse_scroll_momentum;
+    if (friction <= 0) return false;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (!self.pixelScrollEligible()) return false;
+
+    self.mouse.pixel_scroll.momentumStart(velocity, friction);
+    return self.mouse.pixel_scroll.momentumActive();
+}
+
+/// Advance momentum by `dt` seconds. Returns true while momentum is still
+/// running and the apprt should keep ticking.
+pub fn momentumTick(self: *Surface, dt: f64) !bool {
+    const ps = &self.mouse.pixel_scroll;
+    const delta = ps.momentumStep(dt, self.config.mouse_scroll_momentum) orelse return false;
+
+    if (!try self.scrollPixels(delta)) {
+        ps.momentumCancel();
+        return false;
+    }
+
+    try self.queueRender();
+    return ps.momentumActive();
+}
+
+/// Stop any scroll momentum (e.g. a new touch started).
+pub fn momentumCancel(self: *Surface) void {
+    self.mouse.pixel_scroll.momentumCancel();
 }
 
 /// This is called when the content scale of the surface changes. The surface
@@ -3926,6 +4039,9 @@ pub fn mouseButtonCallback(
     defer crash.sentry.thread_state = null;
 
     // log.debug("mouse action={} button={} mods={}", .{ action, button, mods });
+
+    // Any click stops scroll momentum.
+    self.mouse.pixel_scroll.momentumCancel();
 
     // If we have an inspector, we always queue a render
     if (self.inspector != null) {
